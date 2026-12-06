@@ -10,10 +10,80 @@ from services.email_service import send_email
 triage_bp = Blueprint("triage", __name__)
 
 
+def _resolve_batch_filter(conn, mode: str, batch_param: str):
+    """Return (sql_clause, params) for batch filtering: 'latest', 'all', or a specific batch_id."""
+    b = (batch_param or "latest").strip()
+    if b.lower() == "all":
+        return None, []
+    if b.lower() == "latest":
+        where = "WHERE batch_id IS NOT NULL AND batch_id <> ''"
+        params = []
+        if mode and mode.lower() != "all":
+            where += " AND LOWER(prediction_mode) = LOWER(?)"
+            params.append(mode)
+        latest = fetch_one(
+            conn,
+            f"SELECT batch_id FROM prediction_records {where} ORDER BY id DESC LIMIT 1",
+            tuple(params),
+        )
+        if not latest or not latest.get("batch_id"):
+            return None, []
+        latest_id = latest["batch_id"]
+        # Include the latest batch plus any individual predictions created after that batch started
+        first_row = fetch_one(
+            conn,
+            "SELECT MIN(id) AS min_id FROM prediction_records WHERE batch_id = ?",
+            (latest_id,),
+        )
+        min_id = int((first_row or {}).get("min_id") or 0)
+        return "(batch_id = ? OR (batch_id IS NULL AND id >= ?))", [latest_id, min_id]
+    return "batch_id = ?", [b]
+
+
+@triage_bp.get("/predictions/batches")
+def get_prediction_batches():
+    mode = request.args.get("prediction_mode", "").strip()
+    filters = ["batch_id IS NOT NULL", "batch_id <> ''"]
+    params = []
+    if mode and mode.lower() != "all":
+        filters.append("LOWER(prediction_mode) = LOWER(?)")
+        params.append(mode)
+    rows = fetch_all(
+        get_db(),
+        f"""
+        SELECT
+          batch_id,
+          MIN(prediction_mode) AS prediction_mode,
+          COUNT(*) AS student_count,
+          SUM(CASE WHEN risk_tier = 'High' THEN 1 ELSE 0 END) AS high_count,
+          MAX(created_at) AS uploaded_at,
+          MAX(id) AS max_id
+        FROM prediction_records
+        WHERE {' AND '.join(filters)}
+        GROUP BY batch_id
+        ORDER BY max_id DESC
+        LIMIT 50
+        """,
+        tuple(params),
+    )
+    return jsonify([
+        {
+            "batch_id": r["batch_id"],
+            "prediction_mode": r["prediction_mode"],
+            "student_count": int(r["student_count"] or 0),
+            "high_count": int(r["high_count"] or 0),
+            "uploaded_at": r["uploaded_at"].isoformat() if hasattr(r["uploaded_at"], "isoformat") else r["uploaded_at"],
+        }
+        for r in rows
+    ])
+
+
 @triage_bp.get("/predictions")
 def get_predictions():
+    conn = get_db()
     filters = []
     params = []
+    mode = request.args.get("prediction_mode", "").strip()
     for query_name, column in (
         ("risk_tier", "risk_tier"),
         ("suggested_route", "suggested_route"),
@@ -24,6 +94,12 @@ def get_predictions():
         if value and value.lower() != "all":
             filters.append(f"LOWER({column}) = LOWER(?)")
             params.append(value)
+
+    batch_clause, batch_params = _resolve_batch_filter(conn, mode, request.args.get("batch_id", "latest"))
+    if batch_clause:
+        filters.append(batch_clause)
+        params.extend(batch_params)
+
     search = request.args.get("search", "").strip()
     if search:
         filters.append("(LOWER(student_identifier) LIKE LOWER(?) OR LOWER(top_driver) LIKE LOWER(?) OR LOWER(suggested_route) LIKE LOWER(?))")
@@ -40,32 +116,47 @@ def get_predictions():
         "SELECT * FROM prediction_records" + where
         + " ORDER BY dropout_probability DESC, urgency_level DESC, priority_score DESC, id DESC LIMIT ? OFFSET ?"
     )
-    rows = fetch_all(get_db(), sql, tuple(params + [limit, offset]))
+    rows = fetch_all(conn, sql, tuple(params + [limit, offset]))
     return jsonify([serialize_record(row) for row in rows])
 
 
 @triage_bp.get("/predictions/unassigned-high")
 def get_unassigned_high_risk():
+    conn = get_db()
     mode = request.args.get("prediction_mode", "").strip()
     filters = ["risk_tier = 'High'", "intervention_status = 'Unassigned'"]
     params = []
     if mode and mode.lower() != "all":
         filters.append("LOWER(prediction_mode) = LOWER(?)")
         params.append(mode)
-    rows = fetch_all(get_db(), "SELECT * FROM prediction_records WHERE " + " AND ".join(filters) +
-                     " ORDER BY dropout_probability DESC, urgency_level DESC, id DESC", tuple(params))
+    batch_clause, batch_params = _resolve_batch_filter(conn, mode, request.args.get("batch_id", "latest"))
+    if batch_clause:
+        filters.append(batch_clause)
+        params.extend(batch_params)
+    rows = fetch_all(
+        conn,
+        "SELECT * FROM prediction_records WHERE " + " AND ".join(filters)
+        + " ORDER BY dropout_probability DESC, urgency_level DESC, id DESC",
+        tuple(params),
+    )
     return jsonify([serialize_record(row) for row in rows])
 
 
 @triage_bp.get("/predictions/summary")
 def get_predictions_summary():
+    conn = get_db()
     mode = request.args.get("prediction_mode", "").strip()
-    where = ""
-    params = ()
+    filters = []
+    params = []
     if mode and mode.lower() != "all":
-        where = " WHERE LOWER(prediction_mode) = LOWER(?)"
-        params = (mode,)
-    row = fetch_one(get_db(), f"""
+        filters.append("LOWER(prediction_mode) = LOWER(?)")
+        params.append(mode)
+    batch_clause, batch_params = _resolve_batch_filter(conn, mode, request.args.get("batch_id", "latest"))
+    if batch_clause:
+        filters.append(batch_clause)
+        params.extend(batch_params)
+    where = " WHERE " + " AND ".join(filters) if filters else ""
+    row = fetch_one(conn, f"""
         SELECT
           COUNT(*) AS total_assessed,
           SUM(CASE WHEN risk_tier = 'High' THEN 1 ELSE 0 END) AS high_priority_count,
@@ -80,7 +171,7 @@ def get_predictions_summary():
           SUM(CASE WHEN predicted_outcome = 'Enrolled' THEN 1 ELSE 0 END) AS enrolled_monitoring,
           SUM(CASE WHEN predicted_outcome = 'Graduate' THEN 1 ELSE 0 END) AS graduate_class_count
         FROM prediction_records{where}
-    """, params) or {}
+    """, tuple(params)) or {}
     total = int(row.get("total_assessed") or 0)
     high = int(row.get("high_priority_count") or 0)
     medium = int(row.get("medium_priority_count") or 0)

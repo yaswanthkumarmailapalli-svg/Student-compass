@@ -2,7 +2,7 @@
 
 const API = {
   baseUrl: window.location.protocol === 'file:' ? 'http://127.0.0.1:8000' : window.location.origin,
-  timeoutMs: 10000,
+  timeoutMs: 65000,
   async request(path, { method = 'GET', body = undefined, isForm = false } = {}) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
@@ -39,6 +39,7 @@ const statusPill = s => `<span class="st ${STATUS_CLASS[s] || ''}">${esc(s)}</sp
 const fmtDate = iso => { if (!iso) return ''; const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleString(); };
 
 let mode = 'enrol';
+let selectedBatch = 'latest';
 let records = [];
 let unassignedHighRisk = [];
 let summary = null;
@@ -52,9 +53,28 @@ let navLock = 0;
 
 const modeLabel = () => ({ sem1: 'After semester 1', sem2: 'After semester 2' }[mode] || 'At enrollment');
 
+async function loadBatchOptions() {
+  try {
+    const batches = await API.request(`/predictions/batches?prediction_mode=${encodeURIComponent(mode)}`);
+    const sel = $('batchSelect');
+    if (!sel) return;
+    const opts = ['<option value="latest">Latest upload (current)</option>'];
+    batches.forEach((b, idx) => {
+      const tag = idx === 0 ? ' · Current' : '';
+      const dt = fmtDate(b.uploaded_at);
+      opts.push(`<option value="${esc(b.batch_id)}">${esc(b.batch_id)} (${b.student_count} students${tag})${dt ? ' · ' + esc(dt) : ''}</option>`);
+    });
+    opts.push('<option value="all">All saved batches (history combined)</option>');
+    sel.innerHTML = opts.join('');
+    sel.value = [...sel.options].some(o => o.value === selectedBatch) ? selectedBatch : 'latest';
+    selectedBatch = sel.value;
+  } catch (_) {}
+}
+
 async function loadAllFromBackend() {
   const filters = currentFilters();
-  let qUrl = `/predictions?limit=500&prediction_mode=${encodeURIComponent(mode)}`;
+  const bParam = `batch_id=${encodeURIComponent(selectedBatch)}`;
+  let qUrl = `/predictions?limit=500&prediction_mode=${encodeURIComponent(mode)}&${bParam}`;
   if (filters.risk !== 'all') qUrl += `&risk_tier=${encodeURIComponent(filters.risk)}`;
   if (filters.route !== 'all') qUrl += `&suggested_route=${encodeURIComponent(filters.route)}`;
   if (filters.status !== 'all') qUrl += `&intervention_status=${encodeURIComponent(filters.status)}`;
@@ -64,11 +84,11 @@ async function loadAllFromBackend() {
     const [health, recs, sum, ev, insights, gov, highUnassigned] = await Promise.all([
       API.request('/health'),
       API.request(qUrl),
-      API.request(`/predictions/summary?prediction_mode=${encodeURIComponent(mode)}`),
+      API.request(`/predictions/summary?prediction_mode=${encodeURIComponent(mode)}&${bParam}`),
       API.request(`/api/v1/model/evaluation?prediction_mode=${encodeURIComponent(mode)}`),
       API.request(`/api/model-insights?prediction_mode=${encodeURIComponent(mode)}`),
       API.request(`/governance/audit?prediction_mode=${encodeURIComponent(mode)}`),
-      API.request(`/predictions/unassigned-high?prediction_mode=${encodeURIComponent(mode)}`)
+      API.request(`/predictions/unassigned-high?prediction_mode=${encodeURIComponent(mode)}&${bParam}`)
     ]);
     records = recs;
     summary = sum;
@@ -78,6 +98,7 @@ async function loadAllFromBackend() {
     unassignedHighRisk = highUnassigned;
     renderDatasource(health);
     renderAll();
+    await loadBatchOptions();
     await loadOutreachHistory();
     await loadScholarshipApplications();
   } catch (err) {
@@ -100,7 +121,7 @@ async function loadScholarshipApplications() {
 
 async function loadQueueOnly() {
   const filters = currentFilters();
-  let qUrl = `/predictions?limit=500&prediction_mode=${encodeURIComponent(mode)}`;
+  let qUrl = `/predictions?limit=500&prediction_mode=${encodeURIComponent(mode)}&batch_id=${encodeURIComponent(selectedBatch)}`;
   if (filters.risk !== 'all') qUrl += `&risk_tier=${encodeURIComponent(filters.risk)}`;
   if (filters.route !== 'all') qUrl += `&suggested_route=${encodeURIComponent(filters.route)}`;
   if (filters.status !== 'all') qUrl += `&intervention_status=${encodeURIComponent(filters.status)}`;
@@ -129,8 +150,9 @@ function setNum(id, text) {
 
 function renderDatasource(health) {
   const ok = health && health.database === 'connected';
+  const batchTag = selectedBatch === 'latest' ? 'latest batch' : selectedBatch === 'all' ? 'all batches' : selectedBatch;
   $('dsSource').textContent = 'MySQL · dropout_predictor';
-  $('dsRecords').textContent = (summary ? summary.total_assessed : records.length) + ' records (' + modeLabel() + ')';
+  $('dsRecords').textContent = (summary ? summary.total_assessed : records.length) + ' records (' + modeLabel() + ' · ' + batchTag + ')';
   $('dsPred').textContent = 'Trained Random Forest scoring · ' + modeLabel().toLowerCase();
   $('dsApi').textContent = ok ? 'Connected (MySQL active)' : ('DB: ' + (health ? health.database : 'unreachable'));
   $('dsApi').className = ok ? 'apistate-ok' : 'apistate-err';
@@ -172,7 +194,7 @@ function renderDistribution() {
   $('mcGraduate').textContent = 'Graduate: ' + (s ? s.graduate_class_count : 0);
 
   if (!total) {
-    $('distBody').innerHTML = '<div class="empty"><strong>No records in this horizon yet</strong>Use <b>+ Assess Student</b> or <b>Upload Batch CSV / Excel</b> to populate live MySQL distributions.</div>';
+    $('distBody').innerHTML = '<div class="empty"><strong>No records in this view yet</strong>Use <b>+ Assess Student</b>, <b>Upload Batch CSV / Excel</b>, or switch the batch dropdown above to view previous uploads.</div>';
   } else {
     const rows = [
       ['High risk', 'd-high', s.risk_distribution.high_pct, s.high_priority_count],
@@ -204,12 +226,12 @@ function renderRows() {
   const filtering = f.q || f.risk !== 'all' || f.route !== 'all' || f.status !== 'all';
   const total = summary ? summary.total_assessed : records.length;
 
-  $('queueCount').textContent = total ? `Showing ${records.length} of ${total} MySQL records` : 'No records in MySQL for this horizon';
+  $('queueCount').textContent = total ? `Showing ${records.length} of ${total} MySQL records` : 'No records in MySQL for this horizon/batch';
   $('queueTable').classList.toggle('hidden', !records.length);
   $('queueEmpty').classList.toggle('hidden', records.length > 0);
   if (!records.length) {
-    $('emptyTitle').textContent = total ? 'No matching students' : 'No student records in MySQL yet';
-    $('emptyText').textContent = total ? 'No records match the current search and filter controls.' : 'Assess a student or upload a cohort CSV/Excel file to populate the priority queue.';
+    $('emptyTitle').textContent = total ? 'No matching students' : 'No student records in this batch yet';
+    $('emptyText').textContent = total ? 'No records match the current search and filter controls.' : 'Assess a student, upload a cohort CSV/Excel file, or choose a past upload from the batch selector above.';
     $('emptyClear').classList.toggle('hidden', !filtering);
   }
 
@@ -702,9 +724,10 @@ async function submitUpload() {
 
   try {
     const res = await API.request('/predict/batch', { method: 'POST', body: form, isForm: true });
+    selectedBatch = 'latest';
     closeDialog();
     await loadAllFromBackend();
-    toast(`Batch ${res.batch_id}: ${res.total_processed} students saved (${res.high_risk_count} High, ${res.medium_risk_count} Medium).`);
+    toast(`Batch ${res.batch_id}: ${res.total_processed} students saved (${res.high_risk_count} High, ${res.medium_risk_count} Medium). Previous batches remain in batch history.`);
   } catch (err) {
     toast('Batch upload failed: ' + err.message, 'error');
   } finally {
@@ -867,10 +890,10 @@ async function sendScholarshipDirect() {
 
 function exportCsv() {
   if (!records.length) { toast('No records to export.', 'error'); return; }
-  const cols = ['id', 'student_identifier', 'prediction_mode', 'predicted_outcome', 'dropout_probability', 'risk_tier', 'top_driver', 'suggested_route', 'assigned_route', 'intervention_status', 'urgency_level', 'priority_score'];
+  const cols = ['id', 'batch_id', 'student_identifier', 'prediction_mode', 'predicted_outcome', 'dropout_probability', 'risk_tier', 'top_driver', 'suggested_route', 'assigned_route', 'intervention_status', 'urgency_level', 'priority_score'];
   const lines = [cols.join(',')].concat(records.map(r => cols.map(c => `"${String(r[c] ?? '').replace(/"/g, '""')}"`).join(',')));
   const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `student_compass_${mode}_export.csv`;
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `student_compass_${mode}_${selectedBatch}_export.csv`;
   document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(a.href);
   toast('Exported ' + records.length + ' records to CSV.');
 }
@@ -977,9 +1000,17 @@ $('scrim').addEventListener('click', () => {
 
 $('modeSelect').addEventListener('change', async e => {
   mode = e.target.value;
+  selectedBatch = 'latest';
   syncAssessHorizonFields();
   await loadAllFromBackend();
 });
+
+if ($('batchSelect')) {
+  $('batchSelect').addEventListener('change', async e => {
+    selectedBatch = e.target.value;
+    await loadAllFromBackend();
+  });
+}
 
 let searchTimer = null;
 function onSearchInput(val) {

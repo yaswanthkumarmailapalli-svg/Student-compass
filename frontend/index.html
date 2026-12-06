@@ -94,8 +94,14 @@ if(localStorage.getItem('sc-nav')==='pinned')document.documentElement.classList.
 </section>
 
 <section class="mode" aria-label="Prediction mode">
- <div><strong>① Prediction-time mode · Leakage guardrail</strong><small>Choose when the prediction is made. Columns unavailable at that time are excluded before scoring.</small></div>
- <div class="mode-right"><label class="sr-only" for="modeSelect">Prediction time mode</label><select id="modeSelect"><option value="enrol">At enrollment</option><option value="sem1">After semester 1</option><option value="sem2">After semester 2</option></select><span id="modeStatus" class="pill low">Enrollment-safe fields</span></div>
+ <div><strong>① Prediction-time mode · Leakage guardrail</strong><small>Choose when the prediction is made or inspect archived upload batches stored in MySQL.</small></div>
+ <div class="mode-right">
+   <label class="sr-only" for="modeSelect">Prediction time mode</label>
+   <select id="modeSelect"><option value="enrol">At enrollment</option><option value="sem1">After semester 1</option><option value="sem2">After semester 2</option></select>
+   <label class="sr-only" for="batchSelect">Dataset batch history</label>
+   <select id="batchSelect" title="Switch between latest upload and archived batches"><option value="latest">Latest upload (current)</option></select>
+   <span id="modeStatus" class="pill low">Enrollment-safe fields</span>
+ </div>
 </section>
 
 <div class="section-head"><h2>Cohort overview</h2><p id="overviewNote">Calculated live from MySQL records for the active prediction horizon.</p></div>
