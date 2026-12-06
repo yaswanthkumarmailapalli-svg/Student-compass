@@ -1,7 +1,7 @@
 'use strict';
 
 const API = {
-  baseUrl: 'http://127.0.0.1:8000',
+  baseUrl: window.location.protocol === 'file:' ? 'http://127.0.0.1:8000' : window.location.origin,
   timeoutMs: 10000,
   async request(path, { method = 'GET', body = undefined, isForm = false } = {}) {
     const ctrl = new AbortController();

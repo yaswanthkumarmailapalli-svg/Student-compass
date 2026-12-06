@@ -41,7 +41,6 @@ def connect():
     )
     return SQLConnection(connection)
 
-
 def get_db():
     from flask import g
     if "sql_connection" not in g: g.sql_connection = connect()
